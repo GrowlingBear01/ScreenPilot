@@ -1,0 +1,115 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: ScreenPilot private staging gateway
+Parameters:
+  ProjectURL:
+    Type: String
+    AllowedPattern: '^https://[a-z0-9-]+\.supabase\.co$'
+  SecretName:
+    Type: String
+    AllowedPattern: '^[a-zA-Z0-9/_-]+$'
+    Description: Name of the regional staging secret, never a credential value
+  SecretRefreshRevision:
+    Type: String
+    Default: "1"
+    AllowedPattern: '^[1-9][0-9]{0,8}$'
+    Description: Increment after updating Secrets Manager to refresh the gateway environment. Never enter a key here.
+  EnableSecondaryBedrock:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: Enable the optional standby account for Mantle capacity errors
+  EnableAudioProbe:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: Private staging only - temporary Deepgram grants do not enforce stream duration
+  EnableTavily:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: Enable the Node.js documentation staging probe using TAVILY_API_KEY in the existing secret
+  EnableSerper:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: Enable Serper using SERPER_API_KEY in the existing secret
+  EnableBrave:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: Enable Brave using BRAVE_API_KEY in the existing secret
+  EnableTinyFish:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: Enable TinyFish using TINYFISH_API_KEY in the existing secret
+  EnabledServices:
+    Type: String
+    Default: ""
+Conditions:
+  UseAudioProbe: !Equals [!Ref EnableAudioProbe, "true"]
+  UseTavily: !Equals [!Ref EnableTavily, "true"]
+  UseSerper: !Equals [!Ref EnableSerper, "true"]
+  UseBrave: !Equals [!Ref EnableBrave, "true"]
+  UseTinyFish: !Equals [!Ref EnableTinyFish, "true"]
+  UseSearch: !Or [!Condition UseTavily, !Condition UseSerper, !Condition UseBrave, !Condition UseTinyFish]
+  UseSecondaryBedrock: !Equals [!Ref EnableSecondaryBedrock, "true"]
+Resources:
+  Gateway:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .lambda/
+      Handler: index.handler
+      Runtime: nodejs24.x
+      MemorySize: 512
+      Timeout: 120
+      # Share regional concurrency during staging. A zero reservation disables invocation.
+      FunctionUrlConfig:
+        AuthType: AWS_IAM
+        InvokeMode: RESPONSE_STREAM
+      Environment:
+        Variables:
+          SECRET_REFRESH_REVISION: !Ref SecretRefreshRevision
+          SUPABASE_URL: !Ref ProjectURL
+          SUPABASE_SECRET_KEY: !Sub "{{resolve:secretsmanager:${SecretName}:SecretString:SUPABASE_SECRET_KEY}}"
+          BEDROCK_KEY: !Sub "{{resolve:secretsmanager:${SecretName}:SecretString:BEDROCK_KEY}}"
+          BEDROCK_SECONDARY_KEY: !If
+            - UseSecondaryBedrock
+            - !Sub "{{resolve:secretsmanager:${SecretName}:SecretString:BEDROCK_SECONDARY_KEY}}"
+            - !Ref AWS::NoValue
+          BEDROCK_REGION: !Ref AWS::Region
+          TEXT_MODEL: openai.gpt-oss-120b
+          VISION_MODEL: qwen.qwen3-vl-235b-a22b-instruct
+          ENABLED_SERVICES: !Ref EnabledServices
+          ALLOW_UNMETERED_AUDIO: !If [UseAudioProbe, "true", !Ref AWS::NoValue]
+          DEEPGRAM_API_KEY: !If
+            - UseAudioProbe
+            - !Sub "{{resolve:secretsmanager:${SecretName}:SecretString:DEEPGRAM_API_KEY}}"
+            - !Ref AWS::NoValue
+          SEARCH_TOPICS: !If [UseSearch, "Node.js", !Ref AWS::NoValue]
+          SERPER_API_KEY: !If
+            - UseSerper
+            - !Sub "{{resolve:secretsmanager:${SecretName}:SecretString:SERPER_API_KEY}}"
+            - !Ref AWS::NoValue
+          BRAVE_API_KEY: !If
+            - UseBrave
+            - !Sub "{{resolve:secretsmanager:${SecretName}:SecretString:BRAVE_API_KEY}}"
+            - !Ref AWS::NoValue
+          TINYFISH_API_KEY: !If
+            - UseTinyFish
+            - !Sub "{{resolve:secretsmanager:${SecretName}:SecretString:TINYFISH_API_KEY}}"
+            - !Ref AWS::NoValue
+          TAVILY_API_KEY: !If
+            - UseTavily
+            - !Sub "{{resolve:secretsmanager:${SecretName}:SecretString:TAVILY_API_KEY}}"
+            - !Ref AWS::NoValue
+  GatewayLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${Gateway}"
+      RetentionInDays: 14
+Outputs:
+  StagingEndpoint:
+    Description: IAM-protected staging endpoint
+    Value: !GetAtt GatewayUrl.FunctionUrl

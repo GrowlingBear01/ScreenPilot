@@ -1,0 +1,16 @@
+{
+  "name": "screenpilot-showcase",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Curated engineering showcase for ScreenPilot: Real-Time Multimodal AI Desktop Assistant & Serverless Backend",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test highlights/tests/*.check.ts"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.120.1"
+  }
+}

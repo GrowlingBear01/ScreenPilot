@@ -1,0 +1,193 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Temporary ScreenPilot relay benchmark host in the selected VPC. No inbound ports. Guest schedules termination after two hours.",
+  "Parameters": {
+    "VpcId": {
+      "Type": "AWS::EC2::VPC::Id",
+      "Description": "Default VPC in ap-south-1 for the temporary relay benchmark host"
+    },
+    "SubnetId": {
+      "Type": "AWS::EC2::Subnet::Id",
+      "Description": "Public subnet in the selected VPC with a route to an internet gateway"
+    }
+  },
+  "Rules": {
+    "SubnetMatchesVpc": {
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::EachMemberIn": [
+              { "Fn::ValueOfAll": ["AWS::EC2::Subnet::Id", "VpcId"] },
+              { "Fn::RefAll": "AWS::EC2::VPC::Id" }
+            ]
+          },
+          "AssertDescription": "Choose a subnet belonging to the selected VPC."
+        }
+      ]
+    }
+  },
+  "Resources": {
+    "RelayGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "VpcId": {
+          "Ref": "VpcId"
+        },
+        "GroupDescription": "Relay staging outbound only",
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 80,
+            "ToPort": 80,
+            "CidrIp": "0.0.0.0/0"
+          },
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 443,
+            "ToPort": 443,
+            "CidrIp": "0.0.0.0/0"
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Name",
+            "Value": "screenpilot-staging-relay"
+          }
+        ]
+      }
+    },
+    "RelayRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": [
+                  "ec2.amazonaws.com"
+                ]
+              },
+              "Action": [
+                "sts:AssumeRole"
+              ]
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "RelaySessionChannels",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ssm:UpdateInstanceInformation",
+                    "ssmmessages:CreateControlChannel",
+                    "ssmmessages:CreateDataChannel",
+                    "ssmmessages:OpenControlChannel",
+                    "ssmmessages:OpenDataChannel"
+                  ],
+                  "Resource": "*"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "RelayProfile": {
+      "Type": "AWS::IAM::InstanceProfile",
+      "Properties": {
+        "Roles": [
+          {
+            "Ref": "RelayRole"
+          }
+        ]
+      }
+    },
+    "RelayLaunch": {
+      "Type": "AWS::EC2::LaunchTemplate",
+      "Properties": {
+        "LaunchTemplateData": {
+          "InstanceType": "t3.micro",
+          "CreditSpecification": {
+            "CpuCredits": "standard"
+          },
+          "ImageId": "{{resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id}}",
+          "IamInstanceProfile": {
+            "Name": {
+              "Ref": "RelayProfile"
+            }
+          },
+          "MetadataOptions": {
+            "HttpTokens": "required",
+            "HttpPutResponseHopLimit": 1
+          },
+          "NetworkInterfaces": [
+            {
+              "DeviceIndex": 0,
+              "SubnetId": { "Ref": "SubnetId" },
+              "AssociatePublicIpAddress": true,
+              "DeleteOnTermination": true,
+              "Groups": [
+                {
+                  "Fn::GetAtt": [
+                    "RelayGroup",
+                    "GroupId"
+                  ]
+                }
+              ]
+            }
+          ],
+          "BlockDeviceMappings": [
+            {
+              "DeviceName": "/dev/sda1",
+              "Ebs": {
+                "DeleteOnTermination": true,
+                "Encrypted": true,
+                "VolumeType": "gp3",
+                "VolumeSize": 12
+              }
+            }
+          ],
+          "InstanceInitiatedShutdownBehavior": "terminate",
+          "UserData": {
+            "Fn::Base64": "#!/bin/bash\nset -eu\nshutdown -P +120 || { poweroff; exit 1; }\nexport DEBIAN_FRONTEND=noninteractive\napt-get update -qq\napt-get install -y --no-install-recommends ffmpeg\n"
+          }
+        }
+      }
+    },
+    "RelayHost": {
+      "Type": "AWS::EC2::Instance",
+      "Properties": {
+        "LaunchTemplate": {
+          "LaunchTemplateId": {
+            "Ref": "RelayLaunch"
+          },
+          "Version": {
+            "Fn::GetAtt": [
+              "RelayLaunch",
+              "LatestVersionNumber"
+            ]
+          }
+        },
+        "Tags": [
+          {
+            "Key": "Name",
+            "Value": "screenpilot-staging-relay"
+          }
+        ]
+      }
+    }
+  },
+  "Outputs": {
+    "InstanceId": {
+      "Value": {
+        "Ref": "RelayHost"
+      }
+    }
+  }
+}
