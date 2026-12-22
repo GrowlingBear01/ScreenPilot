@@ -53,66 +53,11 @@ Building a real-time multimodal AI assistant hits four hard engineering constrai
 
 ## System Architecture
 
-```mermaid
-flowchart LR
-  subgraph Desktop["Desktop Client (Electron + React + TypeScript)"]
-    UI["Assistant UI"]
-    Audio["Audio Capture & Adaptive Debounce"]
-    Screen["32x18 RGB Change Detector & Settlement"]
-    ONNX["Local MiniLM-L6-v2 (ONNX)"]
-    Prep["Speech-Triggered Prep Controller"]
-  end
-
-  subgraph Cloud["Cloud Backend (AWS ap-south-1 + Supabase)"]
-    Lambda["AWS Lambda Streaming Gateway (Node.js 24, NDJSON)"]
-    Relay["Metered Audio Relay (WebSocket)"]
-    DB["Supabase Auth + PostgreSQL (RLS & Atomic Ledger)"]
-    SM["AWS Secrets Manager"]
-  end
-
-  subgraph Providers["AI, Speech & Search Providers"]
-    Bedrock["Amazon Bedrock (GPT-OSS-120B, Qwen3-VL-235B)"]
-    DG["Deepgram Nova-3"]
-    Search["TinyFish / Tavily / Serper / Brave"]
-  end
-
-  UI --> Audio & Screen
-  Audio --> ONNX & Prep
-  Audio --> Relay --> DG
-  Screen & ONNX & Prep --> Lambda
-  Lambda --> DB
-  Relay --> DB
-  SM -.-> Lambda & Relay
-  Lambda --> Bedrock
-  Lambda --> Search
-```
+![ScreenPilot System Architecture](assets/blueprint-architecture.jpg)
 
 ### Real-Time Voice Pipeline (Sequence)
 
-```mermaid
-sequenceDiagram
-  participant User as Desktop Client
-  participant Relay as Metered WebSocket Relay
-  participant DG as Deepgram Nova-3
-  participant GW as AWS Lambda Gateway
-  participant DB as Supabase PostgreSQL
-  participant LLM as Amazon Bedrock
-
-  User->>Relay: Open authenticated WebSocket
-  Relay->>DB: Reserve initial listening window (e.g. 60s)
-  Relay->>DG: Connect with server-side API key
-  User->>Relay: Stream Opus/WebM chunks
-  Relay-->>DG: Zero-buffer pass-through
-  DG-->>User: Interim transcripts
-  Note over User,GW: If idle >= 30s, fire non-billable listen-ready in background
-  User-->>GW: listen-ready (0 credits, preemptable)
-  GW->>DB: Warm connection & JWKS cache
-  User->>GW: POST listen (UUID requestId + JWT)
-  GW->>DB: Atomic reserve_service RPC
-  GW->>LLM: Stream chat completion (SSE)
-  LLM-->>User: Incremental NDJSON tokens (~399 ms P50)
-  GW->>DB: Idempotent settle_service (commit or refund)
-```
+![Real-Time Voice Pipeline Sequence](assets/blueprint-sequence.jpg)
 
 Deep dive: **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**
 
@@ -134,6 +79,8 @@ Implemented in [`screenshot-fingerprint.ts`](highlights/desktop/screenshot-finge
 | Global 64-bit `pHash` / `dHash` | Usually ignores | Can miss small updates | Low | No |
 | **`32×18` RGB Grid + `SHA-256` + `MotionRegion`** | **Suppressed when localized** | **Detects cell deltas ≥ 14** | **1,728 B / `< 1 ms`** | **Yes** |
 
+![Auto Screenshot and Change Detection Pipeline](assets/blueprint-auto-screenshot.jpg)
+
 ### 2. Streaming Serverless Gateway (`highlights/gateway/`)
 - **Strict Envelope Parsing ([`gateway.ts`](highlights/gateway/gateway.ts)):** Validates HTTP method, payload size (`≤ 5.5 MB`), UUIDs, route allowlists, image MIME/base64 rules, and strips any client-supplied privileged fields.
 - **Atomic Reserve / Settle Ledger:** Every request checks active session, device lease, plan expiry, feature flags, and usage limits in a single PostgreSQL RPC before reaching any AI provider. Duplicate `requestId` values never re-invoke models or double-charge.
@@ -152,6 +99,8 @@ Implemented in [`screenshot-fingerprint.ts`](highlights/desktop/screenshot-finge
 ### 5. Privacy-Preserving Web Verification (`highlights/gateway/search.ts`)
 - Optional second-pass review fetches up to 4 documentation references using **only allowlisted public-topic terms** (never raw user text or profile data).
 - Supports ordered failover across **Tavily**, **Serper**, **Brave**, and **TinyFish** with a per-instance 2-second cooldown, max 2 attempts per lookup, 4-second timeout, and strict HTTPS URL validation (blocking ports, credentials, `.local`, and `.internal` hosts).
+
+![Double-Check Review and Adaptive Web Search Pipeline](assets/blueprint-review-search.jpg)
 
 ---
 
