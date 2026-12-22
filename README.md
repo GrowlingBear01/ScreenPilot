@@ -55,9 +55,68 @@ Building a real-time multimodal AI assistant hits four hard engineering constrai
 
 ![ScreenPilot System Architecture](assets/blueprint-architecture.jpg)
 
+```mermaid
+flowchart LR
+  subgraph Desktop["Desktop Client (Electron + React + TypeScript)"]
+    UI["Assistant UI"]
+    Audio["Audio Capture & Adaptive Debounce"]
+    Screen["32x18 RGB Change Detector & Settlement"]
+    ONNX["Local MiniLM-L6-v2 (ONNX)"]
+    Prep["Speech-Triggered Prep Controller"]
+  end
+
+  subgraph Cloud["Cloud Backend (AWS ap-south-1 + Supabase)"]
+    Lambda["AWS Lambda Streaming Gateway (Node.js 24, NDJSON)"]
+    Relay["Metered Audio Relay (WebSocket)"]
+    DB["Supabase Auth + PostgreSQL (RLS & Atomic Ledger)"]
+    SM["AWS Secrets Manager"]
+  end
+
+  subgraph Providers["AI, Speech & Search Providers"]
+    Bedrock["Amazon Bedrock (GPT-OSS-120B, Qwen3-VL-235B)"]
+    DG["Deepgram Nova-3"]
+    Search["TinyFish / Tavily / Serper / Brave"]
+  end
+
+  UI --> Audio & Screen
+  Audio --> ONNX & Prep
+  Audio --> Relay --> DG
+  Screen & ONNX & Prep --> Lambda
+  Lambda --> DB
+  Relay --> DB
+  SM -.-> Lambda & Relay
+  Lambda --> Bedrock
+  Lambda --> Search
+```
+
 ### Real-Time Voice Pipeline (Sequence)
 
 ![Real-Time Voice Pipeline Sequence](assets/blueprint-sequence.jpg)
+
+```mermaid
+sequenceDiagram
+  participant User as Desktop Client
+  participant Relay as Metered WebSocket Relay
+  participant DG as Deepgram Nova-3
+  participant GW as AWS Lambda Gateway
+  participant DB as Supabase PostgreSQL
+  participant LLM as Amazon Bedrock
+
+  User->>Relay: Open authenticated WebSocket
+  Relay->>DB: Reserve initial listening window (e.g. 60s)
+  Relay->>DG: Connect with server-side API key
+  User->>Relay: Stream Opus/WebM chunks
+  Relay-->>DG: Zero-buffer pass-through
+  DG-->>User: Interim transcripts
+  Note over User,GW: If idle >= 30s, fire non-billable listen-ready in background
+  User-->>GW: listen-ready (0 credits, preemptable)
+  GW->>DB: Warm connection & JWKS cache
+  User->>GW: POST listen (UUID requestId + JWT)
+  GW->>DB: Atomic reserve_service RPC
+  GW->>LLM: Stream chat completion (SSE)
+  LLM-->>User: Incremental NDJSON tokens (~399 ms P50)
+  GW->>DB: Idempotent settle_service (commit or refund)
+```
 
 Deep dive: **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**
 
@@ -81,11 +140,81 @@ Implemented in [`screenshot-fingerprint.ts`](highlights/desktop/screenshot-finge
 
 ![Auto Screenshot and Change Detection Pipeline](assets/blueprint-auto-screenshot.jpg)
 
+```mermaid
+flowchart LR
+  subgraph Capture["Local Capture & Gating (Electron)"]
+    F["Screen Frame Capture (1s sample)"]
+    G["32x18 RGB Grid Fingerprint (1,728 B)"]
+    H["SHA-256 Hash + MotionRegion (< 6x4)"]
+    D{"Changed & Settled?"}
+  end
+
+  subgraph Vision["Vision Analysis (AWS Lambda + Bedrock)"]
+    Q["Latest Frame -> Qwen3-VL-235B"]
+    C["Classify Task Type"]
+    SKIP["Skip & Keep Current Answer"]
+    ORD["Stream Concise Answer"]
+    BATCH["Chronological Batch (up to 6 frames)"]
+    CODE["GPT-OSS-120B Code Generation"]
+  end
+
+  subgraph Out["Output & State"]
+    UI["Stream Answer to UI"]
+    BASE["Commit Baseline Fingerprint"]
+  end
+
+  F --> G --> H --> D
+  H -. "localized motion" .-> F
+  D -- "yes (1.5s settle)" --> Q --> C
+  C -- "same / none" --> SKIP
+  C -- "ordinary / MCQ" --> ORD --> UI
+  C -- "long-coding" --> BATCH --> CODE --> UI
+  UI --> BASE
+```
+
 ### 2. Streaming Serverless Gateway (`highlights/gateway/`)
 - **Strict Envelope Parsing ([`gateway.ts`](highlights/gateway/gateway.ts)):** Validates HTTP method, payload size (`≤ 5.5 MB`), UUIDs, route allowlists, image MIME/base64 rules, and strips any client-supplied privileged fields.
 - **Atomic Reserve / Settle Ledger:** Every request checks active session, device lease, plan expiry, feature flags, and usage limits in a single PostgreSQL RPC before reaching any AI provider. Duplicate `requestId` values never re-invoke models or double-charge.
 - **Automatic Refund Semantics:** Empty outputs, upstream errors, truncated completions, or client disconnects automatically trigger an idempotent refund (with up to 2 settlement attempts).
 - **Provider Failover ([`providers.ts`](highlights/gateway/providers.ts)):** Streams UTF-8 SSE safely across arbitrary chunk boundaries, strips reasoning fields before emitting text, and fails over to a standby Bedrock key or optional Gemini fallback **only on HTTP `429` and `503` before streaming begins**. Never silently retries `401`/`403` or partial streams.
+
+### Atomic Billing, Refund & Failover Lifecycle
+
+![Atomic Billing, Refund and Failover Lifecycle](assets/blueprint-billing-failover.jpg)
+
+```mermaid
+flowchart LR
+  subgraph Admit["Admission & Atomic Reserve (Supabase PG)"]
+    REQ["POST Request (UUID requestId)"]
+    JWT["Verify JWT + Active Lease"]
+    RES["reserve_service RPC (Atomic)"]
+    ALLOW{"Allowed?"}
+    DENY["Return Denied (0 Charged)"]
+  end
+
+  subgraph Exec["Execution & Failover (AWS Lambda)"]
+    P1["Primary: Bedrock Key 1 (SSE)"]
+    CAP{"429 / 503 Pre-Stream?"}
+    P2["Standby Key 2 / Optional Gemini"]
+    ABORT["401 / 403 / Mid-Stream Error -> Abort"]
+  end
+
+  subgraph Settle["Idempotent Settlement (up to 2x)"]
+    OK{"Complete Non-Empty Stream?"}
+    COMMIT["settle_service (success = true) -> Commit Debit"]
+    REFUND["settle_service (success = false) -> Full Refund"]
+  end
+
+  REQ --> JWT --> RES --> ALLOW
+  ALLOW -- "no / duplicate" --> DENY
+  ALLOW -- "yes" --> P1
+  P1 -- "200 OK" --> OK
+  P1 -- "pre-stream error" --> CAP
+  CAP -- "yes (429/503)" --> P2 --> OK
+  CAP -- "no" --> ABORT --> REFUND
+  OK -- "yes" --> COMMIT
+  OK -- "empty / abort" --> REFUND
+```
 
 ### 3. On-Device Semantic Routing (Desktop)
 - Runs a quantized **`MiniLM-L6-v2` ONNX model** (`~21.9 MiB`, 384-dim embeddings, 1 CPU thread, no GPU required) locally in the Electron main process.
@@ -101,6 +230,33 @@ Implemented in [`screenshot-fingerprint.ts`](highlights/desktop/screenshot-finge
 - Supports ordered failover across **Tavily**, **Serper**, **Brave**, and **TinyFish** with a per-instance 2-second cooldown, max 2 attempts per lookup, 4-second timeout, and strict HTTPS URL validation (blocking ports, credentials, `.local`, and `.internal` hosts).
 
 ![Double-Check Review and Adaptive Web Search Pipeline](assets/blueprint-review-search.jpg)
+
+```mermaid
+flowchart LR
+  subgraph Verify["Answer Verification (AWS Lambda)"]
+    ANS["Generated Answer (Manual / Auto)"]
+    REV["Independent Reviewer (GPT-OSS-120B / Vision)"]
+    NEED{"Needs External Fact Check?"}
+  end
+
+  subgraph Search["Privacy-Filtered Web Search"]
+    GATE["Public-Topic Allowlist Gate"]
+    ROT["Tavily -> TinyFish -> Serper -> Brave"]
+    VAL["HTTPS URL Validator (max 4 sources)"]
+  end
+
+  subgraph Verdict["Verdict & Coding Correction"]
+    REV2["Second Review with Evidence"]
+    VER["Verdict + Cited Sources"]
+    MARK["MINIMAL_FIX / FULL_REWRITE_REQUIRED"]
+    FIX["On-Demand Corrected Solution"]
+  end
+
+  ANS --> REV --> NEED
+  NEED -- "no (self-contained)" --> VER
+  NEED -- "yes" --> GATE --> ROT --> VAL --> REV2 --> VER
+  VER --> MARK -- "user click" --> FIX
+```
 
 ---
 
